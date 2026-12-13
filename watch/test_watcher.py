@@ -189,7 +189,7 @@ def test_universe_watchlist_and_hours():
     mon = lambda h, m: dt.datetime(2026, 11, 2, h, m, tzinfo=R)
     for s in syms:   # every universe symbol trades in exactly one of the two windows
         assert w.market_open(s, mon(12, 0)) != w.market_open(s, mon(20, 0)), s
-    for s in ("NOKIA.HE", "ABI.BR", "SAN.MC", "VWCE.DE"):
+    for s in ("NOKIA.HE", "ABI.BR", "SAN.MC", "EUNL.DE"):
         assert s in syms and w.is_eu(s)
 
 def test_cloud_watcher_flag_makes_box_log_only():
