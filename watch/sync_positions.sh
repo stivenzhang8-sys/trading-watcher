@@ -26,5 +26,11 @@ PY
 )"
 n="$(printf '%s' "$json" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')"
 if [ "${1:-}" = "--print" ]; then printf '%s\n' "$json"; exit 0; fi
-printf '%s' "$json" | gh secret set POSITIONS_JSON --repo "$REPO" >/dev/null
-echo "$(date '+%F %T') POSITIONS_JSON updated on $REPO: $n open position(s)"
+rc=0
+printf '%s' "$json" | gh secret set POSITIONS_JSON --repo "$REPO" >/dev/null || rc=$?
+if [ "$rc" -eq 0 ]; then
+  echo "$(date '+%F %T') POSITIONS_JSON updated on $REPO: $n open position(s)"
+fi
+# Refresh independently so a failure of one update does not prevent the other.
+WATCH_REPO="$REPO" python3 "$DIR/watcher.py" --sync-slots || echo "warning: T212 slot gate not updated (the daemon retries)" >&2
+exit "$rc"

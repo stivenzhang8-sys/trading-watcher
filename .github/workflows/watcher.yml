@@ -66,6 +66,7 @@ jobs:
       - name: Watcher pass
         env:
           POSITIONS_JSON: ${{ secrets.POSITIONS_JSON }}
+          T212_SLOTS_FREE: ${{ vars.T212_SLOTS_FREE }}
           WATCH_WEBHOOK_URL: ${{ secrets.WATCH_WEBHOOK_URL }}
           WATCH_WEBHOOK_AUTH: ${{ secrets.WATCH_WEBHOOK_AUTH }}
         run: |

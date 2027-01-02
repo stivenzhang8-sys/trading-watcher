@@ -17,6 +17,7 @@ Usage (from anywhere):
 Env: WATCH_WEBHOOK_URL, WATCH_WEBHOOK_AUTH (optional; else alerts are only logged).
      CLOUD_WATCHER=1 (env or watch.env): the GitHub Actions watcher is active -> this box copy never POSTs (log-only).
 """
+import contextlib, math
 import argparse, copy, datetime as dt, json, logging, logging.handlers, os, re, signal, sys, time
 import types, urllib.request
 from zoneinfo import ZoneInfo
@@ -441,6 +442,154 @@ def stocks_cycle(state, now, all_markets=False):
     flags += position_flags(trades, prices, "t212", state)
     return flags, len(watch_rows)   # count watchlist symbols only (position-only symbols not revealed)
 
+# ----------------------------------------------------------------------------- T212 slot gate
+# The box reads the broker (GET only) and publishes only a time-limited yes/no signal to a GitHub
+# Actions repository variable. Any missing, stale or unreadable state allows the wake.
+T212_MAX_SLOTS = 7
+T212_ENTRY_REASONS = {"candidate", "near_candidate"}
+T212_PIE_PREFIXES = ("VWCE", "SXR8", "4GLD", "SXRV")
+SLOTS_FILE = os.path.join(HERE, "slots_gate.json")
+SLOTS_EVERY_S = 5 * 60
+SLOTS_RENEW_S = 10 * 60
+SLOTS_LEASE_S = 30 * 60
+
+def evaluate_t212_slots(state):
+    """True only when the live strategy book is full. Manual/Pie holdings do not use strategy slots."""
+    if not isinstance(state, dict) or state.get("error"):
+        raise ValueError("invalid T212 state")
+    positions = state.get("positions")
+    if not isinstance(positions, list):
+        raise ValueError("invalid T212 positions")
+    count = 0
+    for p in positions:
+        if not isinstance(p, dict) or not isinstance(p.get("ticker"), str) or not p["ticker"]:
+            raise ValueError("invalid T212 position")
+        t = p["ticker"].upper()
+        if p.get("manual") or any(t.startswith(k) for k in T212_PIE_PREFIXES):
+            continue
+        count += 1
+    return count >= T212_MAX_SLOTS
+
+def read_t212_slots():
+    """Live broker read. Any error -> False (fail open)."""
+    try:
+        return evaluate_t212_slots(tp.t212_state())
+    except Exception as e:
+        # Do not log exception text: broker/network errors are kept out of shared logs.
+        log.warning("T212 slot state unreadable (%s): candidate wakes allowed", type(e).__name__)
+        return False
+
+def cloud_slots_full(raw=None, now=None):
+    raw = os.environ.get("T212_SLOTS_FREE", "") if raw is None else raw
+    try:
+        free, expiry = raw.strip().split(":")
+        expiry = float(expiry)
+        now = time.time() if now is None else now
+        return free == "0" and math.isfinite(expiry) and now < expiry <= now + SLOTS_LEASE_S + 300
+    except Exception:
+        return False
+
+def _load_slots():
+    try:
+        with open(SLOTS_FILE) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _trades_sig():
+    try:
+        st = os.stat(tp.TRADES_CSV)
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+@contextlib.contextmanager
+def _slots_lock():
+    import fcntl
+    with open(SLOTS_FILE + ".lock", "a") as f:
+        deadline = time.time() + 20
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise TimeoutError("slot gate lock timeout")
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+def refresh_t212_slots(state=None):
+    """Re-read the broker and update the GitHub variable on changes and periodic lease renewals."""
+    import subprocess
+    if CLOUD:
+        raise RuntimeError("only the box publishes the slot gate")
+    with _slots_lock():
+        d = _load_slots()
+        sig = _trades_sig()
+        if state is None:
+            full = read_t212_slots()
+        else:
+            try:
+                full = evaluate_t212_slots(state)
+            except Exception:
+                full = False
+        now = time.time()
+        desired = "0" if full else "1"
+        published_at = d.get("published_at", 0)
+        changed = d.get("published") != desired
+        renew = now - published_at >= SLOTS_RENEW_S or now < published_at
+        d.update(full=full, checked_at=now, trades=sig)
+        if changed or renew or d.get("publish_failed"):
+            retry_wait = (d.get("publish_failed") and now < d.get("retry_at", 0)
+                          and d.get("failed_desired") == desired)
+            if not retry_wait:
+                value = f"0:{int(now + SLOTS_LEASE_S)}" if full else "1"
+                ok = False
+                try:
+                    r = subprocess.run(["gh", "variable", "set", "T212_SLOTS_FREE", "--repo", CLOUD_REPO],
+                                       input=value, capture_output=True, text=True, timeout=20)
+                    ok = r.returncode == 0
+                except Exception:
+                    ok = False
+                if ok:
+                    if changed:
+                        log.info("T212 slot gate published: %s", "full" if full else "free")
+                    d.update(published=desired, published_at=now, publish_failed=False)
+                    d.pop("retry_at", None); d.pop("failed_desired", None)
+                else:
+                    # The remote value is now unknown; retry on a later daemon tick.
+                    d.update(published=None, publish_failed=True, retry_at=now + 60, failed_desired=desired)
+                    log.warning("T212 slot gate publish failed; retrying later (a full signal expires automatically)")
+        save_state(d, SLOTS_FILE)
+        return full
+
+def daemon_slots_tick():
+    try:
+        d = _load_slots()
+        now = time.time()
+        checked = d.get("checked_at", 0)
+        if (not d or now - checked >= SLOTS_EVERY_S or now < checked
+                or d.get("trades") != _trades_sig()
+                or (d.get("publish_failed") and now >= d.get("retry_at", 0))):
+            refresh_t212_slots()
+    except Exception as e:
+        log.warning("T212 slot gate refresh failed (%s)", type(e).__name__)
+
+def t212_slots_full(dry_run=False):
+    try:
+        if CLOUD:
+            return cloud_slots_full()
+        if dry_run:
+            return read_t212_slots()
+        return refresh_t212_slots()
+    except Exception as e:
+        log.warning("T212 slot gate error (%s): candidate wakes allowed", type(e).__name__)
+        return False
+
 # ----------------------------------------------------------------------------- dispatch
 def append_alert(rec):
     with open(ALERTS, "a") as f:
@@ -478,6 +627,8 @@ def add_pending(rec, path=None):
                suppressed_by=rec["action"], metrics=rec["metrics"], ts=rec["ts"],
                first_ts=old.get("first_ts", old.get("ts")) if old else rec["ts"],
                count=(old.get("count", 1) + 1) if old else 1)
+    if old and rec["action"] == "slots_full" and old.get("suppressed_by") in ("cap", "post_failed"):
+        new["suppressed_by"] = old["suppressed_by"]   # keep the earlier retry, delivered once a slot is free
     items = [i for i in items if i.get("key") != key] + [new]
     write_pending(items, path)
 
@@ -485,9 +636,17 @@ def handle_flags(flags, state, now, dry_run=False, poster=post_webhook):
     url, _ = webhook_cfg()
     configured = bool(url)
     results = []
+    gate_cache = []
+    def slots_full():
+        if not gate_cache:
+            gate_cache.append(t212_slots_full(dry_run=dry_run))
+        return gate_cache[0]
     for fl in flags:
         lk = fl.pop("_level_key", None)
-        action = decide(state, fl, now, configured)
+        if fl["account"] == "t212" and fl["reason"] in (T212_ENTRY_REASONS | {"pending_batch"}) and slots_full():
+            action = "slots_full"
+        else:
+            action = decide(state, fl, now, configured)
         if action == "cooldown":
             continue
         payload = dict(account=fl["account"], symbol=fl["symbol"], reason=fl["reason"],
@@ -497,6 +656,8 @@ def handle_flags(flags, state, now, dry_run=False, poster=post_webhook):
         if action == "wake" and CLOUD:
             payload["source"] = "github-actions"
             attached = [i for i in read_pending() if i.get("account") == fl["account"]]
+            if fl["account"] == "t212" and any(i.get("reason") in T212_ENTRY_REASONS for i in attached) and slots_full():
+                attached = [i for i in attached if i.get("reason") not in T212_ENTRY_REASONS]
             if attached:   # flags suppressed earlier (cap / session due) ride along with this wake
                 payload["pending"] = attached
         if action == "wake":
@@ -533,7 +694,7 @@ def handle_flags(flags, state, now, dry_run=False, poster=post_webhook):
         log.info(msg)
         if not dry_run:
             append_alert(rec)
-            if rec["action"] in ("cap", "session_due", "post_failed"):
+            if rec["action"] in ("cap", "session_due", "post_failed", "slots_full"):
                 add_pending(rec)   # a failed POST must not lose a transition-only flag: retried as a pending batch
         results.append(rec)
     return results
@@ -584,6 +745,16 @@ def send_pending_batches(state, now, dry_run=False, poster=post_webhook, woke=Fa
     items = read_pending()
     for acct in ("kraken", "t212"):
         mine = [i for i in items if i.get("account") == acct]
+        if acct == "t212" and any(i.get("reason") in T212_ENTRY_REASONS for i in mine):
+            triggers = any(i.get("suppressed_by") in ("cap", "post_failed") for i in mine)
+            if triggers and t212_slots_full(dry_run=dry_run):
+                kept = [i for i in mine if i.get("reason") not in T212_ENTRY_REASONS]
+                retained = len(mine) - len(kept)
+                if CLOUD:
+                    log.info("pending batch t212 -> slots_full: %d candidate item(s) retained", retained)
+                else:
+                    log.info("pending batch t212 -> slots_full")
+                mine = kept
         if not any(i.get("suppressed_by") in ("cap", "post_failed") for i in mine):
             continue
         if wakes_today(state, now) >= DAILY_CAP or session_due_soon(acct, now)[0]:
@@ -673,9 +844,14 @@ def daemon():
     except Exception as e:
         log.warning("baseline seeding error: %s", e)
     nxt = {"crypto": time.time() + 60, "stocks": time.time() + 60}
+    try:
+        refresh_t212_slots()   # always refresh the gate on daemon start
+    except Exception as e:
+        log.warning("T212 slot gate refresh failed (%s)", type(e).__name__)
     every = {"crypto": CRYPTO_EVERY_S, "stocks": STOCKS_EVERY_S}
     try:
         while not _stop:
+            daemon_slots_tick()
             for kind in ("crypto", "stocks"):
                 if time.time() >= nxt[kind]:
                     nxt[kind] = time.time() + every[kind]
@@ -704,6 +880,7 @@ def main(argv=None):
     ap.add_argument("--all-markets", action="store_true", help="scan stocks even if their market is closed")
     ap.add_argument("--test-post", action="store_true", help="send one connectivity test POST")
     ap.add_argument("--cloud", action="store_true", help="GitHub Actions single pass (see cloud_once)")
+    ap.add_argument("--sync-slots", action="store_true", help="box only: refresh the GitHub T212 slot gate variable")
     ap.add_argument("--state-dir", default=os.environ.get("WATCH_STATE_DIR", ".watch-state"))
     a = ap.parse_args(argv)
     if a.cloud:
@@ -712,6 +889,16 @@ def main(argv=None):
         setup_logging(verbose=True, file=False)
         return cloud_once(a.state_dir, a.dry_run, a.all_markets)
     load_env_file()
+    if a.sync_slots:
+        setup_logging(verbose=False)
+        try:
+            full = refresh_t212_slots()
+        except Exception as e:
+            print(f"T212 slot gate refresh failed ({type(e).__name__})", file=sys.stderr)
+            return 1
+        d = _load_slots()
+        print("T212_SLOTS_FREE=%s%s" % ("0" if full else "1", "" if not d.get("publish_failed") else " (GitHub update failed; retry by daemon)"))
+        return 1 if d.get("publish_failed") else 0
     setup_logging(verbose=not a.daemon)
     if a.test_post:
         payload = dict(account="test", symbol="TEST", reason="watcher connectivity test - do nothing",

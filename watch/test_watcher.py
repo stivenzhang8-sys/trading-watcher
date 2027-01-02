@@ -8,6 +8,14 @@ import watcher as w, tempfile
 _T = tempfile.mkdtemp()
 w.ALERTS = os.path.join(_T, "alerts.jsonl"); w.STATE_FILE = os.path.join(_T, "state.json"); w.PENDING = os.path.join(_T, "pending.jsonl")
 import pending as pcli
+import contextlib, types
+from unittest import mock
+
+# Existing tests run offline with free slots; the gate tests below patch these functions themselves.
+w.SLOTS_FILE = os.path.join(_T, "slots_gate.json")
+_original_slots_full = w.t212_slots_full
+w.t212_slots_full = lambda dry_run=False: False
+
 
 R = w.ROME
 def st(): return dict(cooldowns={}, wakes=[], status={}, levels_fired={})
@@ -312,6 +320,201 @@ def test_stocks_cycle_counts_watchlist_only():
     finally:
         w.stock_symbols, w.open_trades, w.tp.scan_stocks, w.market_open = orig
     assert n == 2
+
+
+@contextlib.contextmanager
+def gate_env(cloud, broker):
+    saved = (w.CLOUD, w.t212_slots_full, w.tp.TRADES_CSV)
+    env = dict(os.environ)
+    published = []
+    data = {"broker": broker}
+    def get_state():
+        if isinstance(data["broker"], Exception):
+            raise data["broker"]
+        return data["broker"]
+    def run(cmd, **kw):
+        assert cmd[:4] == ["gh", "variable", "set", "T212_SLOTS_FREE"], cmd
+        if data.get("gh_fail"):
+            return types.SimpleNamespace(returncode=1)
+        published.append(kw["input"])
+        data["remote"] = kw["input"]
+        return types.SimpleNamespace(returncode=0)
+    def full_env(full):
+        if full:
+            os.environ["T212_SLOTS_FREE"] = "0:%d" % int(time.time() + 600)
+        else:
+            os.environ["T212_SLOTS_FREE"] = "1"
+    try:
+        _reset_pending()
+        if os.path.exists(w.SLOTS_FILE):
+            os.remove(w.SLOTS_FILE)
+        w.CLOUD = cloud
+        w.t212_slots_full = _original_slots_full
+        w.tp.TRADES_CSV = os.path.join(_T, "gate-trades.csv")
+        os.environ["WATCH_WEBHOOK_URL"] = "http://invalid.example/never"
+        full_env(isinstance(broker, dict) and len(broker.get("positions", [])) >= 7)
+        with mock.patch.object(w.tp, "t212_state", side_effect=get_state), mock.patch("subprocess.run", side_effect=run):
+            data.update(published=published, set_cloud=full_env)
+            yield data
+    finally:
+        _reset_pending()
+        w.CLOUD, w.t212_slots_full, w.tp.TRADES_CSV = saved
+        os.environ.clear(); os.environ.update(env)
+
+def book(n):
+    return dict(positions=[dict(ticker=f"TEST{i}_EQ") for i in range(n)])
+
+MON = dt.datetime(2026, 11, 2, 0, 30, tzinfo=R)
+
+def test_gate_full_suppresses_local_and_cloud():
+    for cloud in (False, True):
+        with gate_env(cloud, book(7)) as g:
+            s = st(); calls = []
+            flags = [fl(sym="AAA", acct="t212"), fl(sym="BBB", reason="near_candidate", acct="t212"),
+                     fl(sym="PENDING", reason="pending_batch", acct="t212")]
+            res = w.handle_flags(flags, s, MON, poster=poster_ok(calls))
+            assert calls == [] and [r["action"] for r in res] == ["slots_full"] * 3
+            assert s["wakes"] == [] and s["cooldowns"] == {}
+            assert len(w.read_pending()) == 3
+            assert w.read_pending()[0]["suppressed_by"] == "slots_full"
+            _reset_pending()
+            for reason in ("candidate", "near_candidate"):
+                w.add_pending(dict(account="t212", symbol="OLD", reason=reason, action="cap",
+                                   metrics={}, ts=MON.isoformat()))
+            assert w.send_pending_batches(s, MON, poster=poster_ok(calls)) == [] and calls == []
+            assert len(w.read_pending()) == 2
+
+def test_gate_free_wakes_local_and_cloud():
+    for cloud in (False, True):
+        with gate_env(cloud, book(6)):
+            calls = []
+            res = w.handle_flags([fl(sym="AAA", acct="t212"),
+                                  fl(sym="BBB", reason="near_candidate", acct="t212")],
+                                 st(), MON, poster=poster_ok(calls))
+            assert [r["action"] for r in res] == ["wake", "wake"] and len(calls) == 2
+            w.add_pending(dict(account="t212", symbol="OLD", reason="candidate", action="cap",
+                               metrics={}, ts=MON.isoformat()))
+            b = w.send_pending_batches(st(), MON, poster=poster_ok(calls))
+            assert len(b) == 1 and calls[-1]["reason"] == "pending_batch"
+
+def test_gate_unreadable_fails_open_local():
+    for bad in (RuntimeError("HTTP 429"), RuntimeError("API error"), None, {}, dict(positions=None),
+                dict(positions=["invalid"])):
+        with gate_env(False, book(7)) as g:
+            calls = []
+            assert w.t212_slots_full() is True
+            g["broker"] = bad
+            res = w.handle_flags([fl(sym="AAA", acct="t212")], st(), MON, poster=poster_ok(calls))
+            assert res[0]["action"] == "wake" and len(calls) == 1
+            assert g["remote"] == "1"
+
+def test_gate_unreadable_fails_open_cloud():
+    for raw in ("", "1", "0", "invalid", "0:bad", "0:1", "0:nan", "0:inf",
+                "0:%d" % int(time.time() + 86400)):
+        with gate_env(True, book(7)):
+            os.environ["T212_SLOTS_FREE"] = raw
+            calls = []
+            res = w.handle_flags([fl(sym="AAA", acct="t212")], st(), MON, poster=poster_ok(calls))
+            assert res[0]["action"] == "wake" and len(calls) == 1
+            w.add_pending(dict(account="t212", symbol="OLD", reason="candidate", action="cap",
+                               metrics={}, ts=MON.isoformat()))
+            assert len(w.send_pending_batches(st(), MON, poster=poster_ok(calls))) == 1
+    with gate_env(True, book(7)):
+        os.environ.pop("T212_SLOTS_FREE", None)
+        assert w.t212_slots_full() is False
+
+def test_gate_keeps_other_accounts_and_alerts():
+    for cloud in (False, True):
+        with gate_env(cloud, book(7)):
+            calls = []
+            for reason in ("candidate", "reached_1.5R"):
+                w.add_pending(dict(account="t212", symbol="OLD", reason=reason, action="cap",
+                                   metrics={}, ts=MON.isoformat()))
+            b = w.send_pending_batches(st(), MON, poster=poster_ok(calls))
+            assert len(b) == 1
+            assert [i["reason"] for i in calls[-1]["pending"]] == ["reached_1.5R"]
+            assert [i["reason"] for i in w.read_pending()] == ["candidate"]
+            flags = [fl(sym="KRK", acct="kraken"), fl(sym="KRK2", reason="near_candidate", acct="kraken"),
+                     fl(sym="H", reason="near_stop", acct="t212"),
+                     fl(sym="H", reason="reached_1.5R", acct="t212"),
+                     fl(sym="H", reason="trail_start_2R", acct="t212"),
+                     fl(sym="WATCHER", reason="error", acct="t212"),
+                     fl(sym="TEST", reason="test", acct="test")]
+            res = w.handle_flags(flags, st(), MON, poster=poster_ok(calls))
+            assert len(res) == len(flags)
+            assert all(r["action"] in ("wake", "cap") for r in res)
+            assert any(c["reason"] == "near_stop" for c in calls)
+            assert any(c["account"] == "kraken" for c in calls)
+            assert any(i["reason"] == "candidate" for i in w.read_pending())
+            for c in calls:
+                if c["account"] == "t212":
+                    assert all(i["reason"] != "candidate" for i in c.get("pending", []))
+
+def test_gate_ignores_manual_and_pie_holdings():
+    manual = [dict(ticker=t, quantity=1, averagePrice=10, currentPrice=10)
+              for t in ("VWCEd_EQ", "SXR8d_EQ", "4GLDd_EQ", "SXRVd_EQ", "PIEXd_EQ")]
+    strategy = [dict(ticker=f"TEST{i}_EQ", quantity=1, averagePrice=10, currentPrice=10) for i in range(6)]
+    orders = [dict(ticker="PIEXd_EQ", type="MARKET", quantity=None, value=10, side="BUY")]
+    portfolio = manual + strategy
+    def get(path):
+        if path == "/equity/account/cash":
+            return dict(total=100, free=100)
+        if path == "/equity/portfolio":
+            return portfolio
+        if path == "/equity/orders":
+            return orders
+        raise AssertionError(path)
+    if hasattr(w.tp, "pie_order_tickers"):
+        with mock.patch.object(w.tp, "t212_get", side_effect=get), \
+             mock.patch.object(w.tp, "t212_manual_tickers",
+                               return_value={"VWCED_EQ", "SXR8D_EQ", "4GLDD_EQ", "SXRVD_EQ"}):
+            assert w.read_t212_slots() is False
+            portfolio.append(dict(ticker="TEST6_EQ", quantity=1, averagePrice=10, currentPrice=10))
+            assert w.read_t212_slots() is True
+    state = book(6)
+    state["positions"] += [dict(ticker=p["ticker"]) for p in manual[:4]]
+    assert w.evaluate_t212_slots(state) is False
+
+def test_gate_refresh_publishes_changes_and_retries():
+    with gate_env(False, book(7)) as g:
+        clock = [time.time()]
+        with mock.patch.object(w.time, "time", side_effect=lambda: clock[0]):
+            assert w.refresh_t212_slots() is True
+            assert w.cloud_slots_full(g["remote"]) is True
+            w.daemon_slots_tick()
+            assert len(g["published"]) == 1
+            # A stop fill is picked up by the periodic broker read, even without a log change.
+            g["broker"] = book(6)
+            clock[0] += w.SLOTS_EVERY_S
+            w.daemon_slots_tick()
+            assert g["remote"] == "1"
+            # A logged new entry triggers a refresh before the next periodic read.
+            g["broker"] = book(7)
+            with open(w.tp.TRADES_CSV, "a") as f:
+                f.write("changed\n")
+            w.daemon_slots_tick()
+            assert w.cloud_slots_full(g["remote"]) is True
+            clock[0] += w.SLOTS_RENEW_S
+            w.daemon_slots_tick()
+            assert len(g["published"]) == 4
+            # GitHub failure: retry; the old cloud signal expires on its own.
+            old = g["remote"]
+            g["broker"] = book(6); g["gh_fail"] = True
+            assert w.refresh_t212_slots() is False
+            assert w._load_slots()["publish_failed"] is True
+            assert w.cloud_slots_full(old, now=clock[0] + w.SLOTS_LEASE_S + 1) is False
+            g["gh_fail"] = False
+            clock[0] += 61
+            w.daemon_slots_tick()
+            assert g["remote"] == "1" and not w._load_slots()["publish_failed"]
+            # Dry run neither publishes nor writes local gate state.
+            before = open(w.SLOTS_FILE).read()
+            n = len(g["published"])
+            g["broker"] = book(7)
+            calls = []
+            res = w.handle_flags([fl(sym="AAA", acct="t212")], st(), MON, dry_run=True, poster=poster_ok(calls))
+            assert res[0]["action"] == "slots_full" and calls == []
+            assert open(w.SLOTS_FILE).read() == before and len(g["published"]) == n
 
 if __name__ == "__main__":
     n = 0
